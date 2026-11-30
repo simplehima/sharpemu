@@ -367,6 +367,43 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // An upload of ParallelSweepCopyBytes or more copies with the parallel copy's helpers, into the ring or a temporary source.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALargeUploadCopiesTheSameBytesInParallel(bool useTemporaryBuffer)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const int length = 0x60000;
+        var address = harness.MapBacked(0x100000, ReadWrite);
+        var pattern = new byte[length];
+        for (var index = 0; index < length; index++) pattern[index] = (byte)(index * 7 + index / 4096);
+        harness.Write(address, pattern);
+        harness.Write(address + 0x80000, pattern);
+        harness.Worker.Run(() =>
+        {
+            using var staging = new GpuRingBuffer(_vulkan.DeviceInfo, harness.Scheduler,
+                GpuBufferUsage.Upload, useTemporaryBuffer ? 8UL : 2UL * length);
+            using var parallel = new ParallelGuestCopy(harness.Memory, 3);
+            var uploader = new GuestBufferUploader(_vulkan.DeviceInfo, harness.Scheduler, harness.Memory, staging, parallel);
+            BufferCopy[] regions = [new(0, 0, length), new(length, 0x80000, length)];
+            var source = uploader.PrepareSource(address, regions, 2 * length, address, 0x80000 + length);
+            Assert.NotNull(source);
+            Assert.Equal(useTemporaryBuffer, !ReferenceEquals(staging, source));
+            using var download = new GpuBuffer(_vulkan.DeviceInfo, harness.Scheduler,
+                GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, 2 * length);
+            download.CopyFrom(harness.Scheduler.Current, source, regions[0].SrcOffset, 0, 2 * length,
+                AccessFlags.HostWriteBit, AccessFlags.None,
+                AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit, AccessFlags.HostReadBit);
+            harness.Scheduler.Finish();
+            download.Invalidate(0, 2 * length);
+            Assert.Equal(pattern, download.Mapped[..length].ToArray());
+            Assert.Equal(pattern, download.Mapped[length..(2 * length)].ToArray());
+        });
+        harness.Shutdown();
+    }
+
     [Fact]
     public void EmptyUploadDoesNotReserveStagingBytes()
     {
@@ -875,6 +912,77 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(HostPageProtection.ReadWrite, harness.Protection(address));
         Assert.True(harness.Cache.HasCpuDirtyPages(address, Page));
         Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(harness.Read(address + 0x3C, 4)));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void OverwritingWrite_OverTheWholeGpuWrittenRange_DropsTheGpuDataWithoutDownloadingIt()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address + 0x100, 0x40, isWritten: true);
+            buffer.Fill(offset, 0x40, 0xCAFEF00D);
+        });
+        Assert.True(harness.Cache.HasGpuDirtyBytes(address + 0x100, 0x40));
+
+        Assert.True(harness.Store.MarkCpuWriteOverwriting(address + 0x80, 0x100));
+
+        Assert.False(harness.Cache.HasGpuDirtyPages(address, Page));
+        Assert.False(harness.Cache.HasGpuDirtyBytes(address, 0x2000));
+        Assert.True(harness.Cache.HasCpuDirtyPages(address, Page));
+        // The GPU bytes were never downloaded into guest memory.
+        Assert.Equal(0u, BitConverter.ToUInt32(harness.Read(address + 0x100, 4)));
+
+        // The bytes the write leaves are what the GPU sees next.
+        var written = Pattern(0x100, 5);
+        harness.Write(address + 0x80, written);
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address + 0x80, 0x100, isWritten: false));
+        Assert.Equal(written, harness.ReadBack(buffer, offset, 0x100));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void OverwritingWrite_ThatLeavesPartOfTheGpuDataOutside_StillDownloadsIt()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address + 0x100, 0x40, isWritten: true);
+            buffer.Fill(offset, 0x40, 0xCAFEF00D);
+        });
+
+        // The write covers only the second half of the range the GPU wrote.
+        Assert.True(harness.Store.MarkCpuWriteOverwriting(address + 0x120, 0x20));
+
+        Assert.False(harness.Cache.HasGpuDirtyBytes(address, 0x2000));
+        Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(harness.Read(address + 0x100, 4)));
+        Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(harness.Read(address + 0x13C, 4)));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void OverwritingWrite_NextToGpuDataOnTheSamePage_DownloadsThatData()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address + 0x800, 0x40, isWritten: true);
+            buffer.Fill(offset, 0x40, 0xCAFEF00D);
+        });
+
+        // The CPU replaces bytes elsewhere in the page; the GPU range must survive it.
+        Assert.True(harness.Store.MarkCpuWriteOverwriting(address + 0x100, 0x100));
+
+        Assert.False(harness.Cache.HasGpuDirtyBytes(address, 0x2000));
+        Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(harness.Read(address + 0x800, 4)));
+        Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(harness.Read(address + 0x83C, 4)));
         harness.Shutdown();
     }
 

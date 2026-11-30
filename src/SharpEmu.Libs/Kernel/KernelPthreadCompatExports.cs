@@ -665,6 +665,34 @@ public static class KernelPthreadCompatExports
     public static int PosixPthreadCondattrDestroy(CpuContext ctx)
         => PthreadCondattrDestroyCore(ctx, ctx[CpuRegister.Rdi], posixErrors: true);
 
+    // Per guest thread; guest threads run 1:1 on host threads. 0 = PTHREAD_CANCEL_ENABLE (default).
+    [ThreadStatic]
+    private static int _cancelState;
+
+    [SysAbiExport(
+        Nid = "lZzFeSxPl08",
+        ExportName = "pthread_setcancelstate",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PosixPthreadSetcancelstate(CpuContext ctx)
+    {
+        var state = unchecked((int)ctx[CpuRegister.Rdi]);
+        var oldStateAddress = ctx[CpuRegister.Rsi];
+        if (state is not (0 or 1))
+        {
+            return PosixInvalidArgument;
+        }
+
+        var previous = _cancelState;
+        if (oldStateAddress != 0 && !TryWriteUInt32(ctx, oldStateAddress, unchecked((uint)previous)))
+        {
+            return PosixBadAddress;
+        }
+
+        _cancelState = state;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
     [SysAbiExport(
         Nid = "cTDYxTUNPhM",
         ExportName = "pthread_condattr_getclock",
@@ -2306,10 +2334,18 @@ public static class KernelPthreadCompatExports
         }
     }
 
+    private static readonly bool _tracePthreadWake =
+        string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_PTHREADS"), "1", StringComparison.Ordinal);
+
     private static void WakeProfiledMutexWaiter(PthreadMutexState state, PthreadMutexWaiter waiter)
     {
         ProfileMutexHandoff(state, "WakeStarted", waiter: waiter);
         var wakeCount = GuestThreadExecution.Scheduler?.WakeBlockedThreads(waiter.WakeKey, 1) ?? 0;
+        if (_tracePthreadWake)
+        {
+            Console.Error.WriteLine($"[LOADER][TRACE] pthread_mutex_handoff_wake key={waiter.WakeKey} thread=0x{waiter.ThreadId:X16} owner=0x{state.OwnerThreadId:X16} woke={wakeCount}");
+        }
+
         ProfileMutexHandoff(state, "WakeFinished", waiter: waiter, result: wakeCount);
     }
 

@@ -154,6 +154,119 @@ public sealed class GuestGpuMemory : IDisposable
 
     private const ulong GuestWriteGranule = 0x4000;
 
+    // Both hooks execute outside admission/tracker/image locks. The reserved hook is for
+    // deterministic tests only: it must never request work from the GPU queue.
+    internal Action<int>? BeforeManagedWriteReservationForTest;
+    internal Action? ManagedWriteReservedForTest;
+
+    internal readonly ref struct ManagedWriteLease(GuestGpuMemory memory, ulong address, ulong size,
+        GuestWriteReservations.CpuAttempt? attempt, bool emulatorWrite)
+    {
+        public void Dispose()
+        {
+            if (memory is null || attempt?.Released == true) return;
+            try
+            {
+                // Include partial or failed copies: any page may have received new bytes.
+                memory.MarkManagedWriteParts(address, size, landed: true, emulatorWrite);
+            }
+            finally
+            {
+                attempt?.Dispose();
+            }
+        }
+    }
+
+    // emulatorWrite: the write goes through one backing view, so the stores take PrepareEmulatorWrite before it and
+    // NoteEmulatorWrite after it; otherwise MarkCpuWrite before and MarkCpuWriteLanded after.
+    internal ManagedWriteLease BeginManagedWrite(ulong address, ulong size, bool emulatorWrite = false)
+    {
+        var valid = address != 0 && size != 0 && new GuestSpan(address, size).IsValid;
+        for (var retry = 0; ; retry++)
+        {
+            GuestWriteReservations.CpuAttempt? attempt = valid ? _pages.ManagedWrites.BeginCpuAttempt(address, size) : null;
+            try
+            {
+                // Recovery can relay to the GPU; no reservation is held yet.
+                GuestImageWriteTracker.NotifyManagedWrite(address, size);
+                MarkManagedWriteParts(address, size, landed: false, emulatorWrite);
+                BeforeManagedWriteReservationForTest?.Invoke(retry);
+                if (attempt is { } activeAttempt && !activeAttempt.TryReserve())
+                {
+                    activeAttempt.Dispose();
+                    continue;
+                }
+                if (attempt is not null) ManagedWriteReservedForTest?.Invoke();
+                return new ManagedWriteLease(this, address, size, attempt, emulatorWrite);
+            }
+            catch
+            {
+                attempt?.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private void MarkManagedWriteParts(ulong address, ulong size, bool landed, bool emulatorWrite)
+    {
+        if (size == 0 || !new GuestSpan(address, size).IsValid) return;
+        var snapshot = Volatile.Read(ref _spanSnapshot) ?? throw new ObjectDisposedException(nameof(GuestGpuMemory));
+        var lazy = Volatile.Read(ref _lazySnapshot);
+        if (snapshot.Contains(address, size) || lazy.Contains(address, size))
+        {
+            MarkManagedWritePart(address, size, landed, emulatorWrite);
+            return;
+        }
+
+        MarkPartialManagedWrite(snapshot, lazy, address, size, landed, emulatorWrite);
+    }
+
+    private void MarkManagedWritePart(ulong address, ulong size, bool landed, bool emulatorWrite)
+    {
+        if (emulatorWrite)
+        {
+            if (landed) NoteEmulatorWrite(address, size);
+            else PrepareEmulatorWrite(address, size);
+        }
+        else if (landed)
+        {
+            MarkCpuWriteLanded(address, size);
+        }
+        else
+        {
+            _ = MarkCpuWrite(address, size);
+        }
+    }
+
+    // Keep the callback closure off the common full-span path. Every intersection with a registered span or a lazily backed
+    // range matters; a part both cover is marked twice, which repeats the same conservative mark.
+    private void MarkPartialManagedWrite(SpanSnapshot snapshot, SpanSnapshot lazy, ulong address, ulong size, bool landed,
+        bool emulatorWrite)
+    {
+        // HostCallTrims.MarkClosureFree: the same overlap walk, its state passed in by value instead of a closure allocated
+        // for each call.
+        if (HostCallTrims.MarkClosureFree)
+        {
+            var state = (Memory: this, Landed: landed, Emulator: emulatorWrite);
+            snapshot.ForEachOverlap(address, size, state,
+                static (part, partAddress, partSize) => part.Memory.MarkManagedWritePart(partAddress, partSize, part.Landed, part.Emulator));
+            lazy.ForEachOverlap(address, size, state,
+                static (part, partAddress, partSize) => part.Memory.MarkManagedWritePart(partAddress, partSize, part.Landed, part.Emulator));
+            return;
+        }
+
+        MarkPartialManagedWriteWithClosure(snapshot, lazy, address, size, landed, emulatorWrite);
+    }
+
+    // A separate method: a lambda capturing a parameter allocates its closure on entry to the method that holds it.
+    private void MarkPartialManagedWriteWithClosure(SpanSnapshot snapshot, SpanSnapshot lazy, ulong address, ulong size,
+        bool landed, bool emulatorWrite)
+    {
+        void Visit(ulong partAddress, ulong partSize) => MarkManagedWritePart(partAddress, partSize, landed, emulatorWrite);
+        snapshot.ForEachOverlap(address, size, Visit);
+        lazy.ForEachOverlap(address, size, Visit);
+    }
+
 
     public bool MarkCpuWrite(ulong address, ulong size)
     {
@@ -197,7 +310,7 @@ public sealed class GuestGpuMemory : IDisposable
 
         if (Buffers is { } buffers && buffers.MayHoldGpuData(address, size))
         {
-            _ = buffers.MarkCpuWrite(address, size);
+            _ = buffers.MarkCpuWriteOverwriting(address, size);
         }
 
         _ = Images?.MarkCpuWrite(address, size);
@@ -444,8 +557,10 @@ public sealed class GuestGpuMemory : IDisposable
 
             if (attachment?.Gpu is { } gpu && !gpu.IsGpuQueueThread)
             {
+                var timelineWait = SharpEmu.HLE.Diagnostics.FrameTimeline.Begin();
                 if (gpu.TryRunAfterPendingWork(() => Unmap(attachment.Scheduler)))
                 {
+                    SharpEmu.HLE.Diagnostics.FrameTimeline.End(timelineWait, "wait:unmap queued behind GPU work", 10);
                     return;
                 }
 
@@ -509,12 +624,16 @@ public sealed class GuestGpuMemory : IDisposable
                 var dispatchStarted = GuestMemoryProfile.GetTimestamp();
                 long callbackStarted = 0;
                 long callbackFinished = 0;
+                var timelineWait = SharpEmu.HLE.Diagnostics.FrameTimeline.Begin();
                 var accepted = gpu.TryRunAfterPendingWork(() =>
                 {
                     callbackStarted = GuestMemoryProfile.GetTimestamp();
+                    var timelineApply = SharpEmu.HLE.Diagnostics.FrameTimeline.Begin();
                     ApplyChange(attachment.Scheduler);
+                    SharpEmu.HLE.Diagnostics.FrameTimeline.End(timelineApply, "gpu:apply mapping change (drain + change)", 10);
                     callbackFinished = GuestMemoryProfile.GetTimestamp();
                 });
+                SharpEmu.HLE.Diagnostics.FrameTimeline.End(timelineWait, "wait:mapping change queued behind GPU work", 10);
                 var callerResumed = GuestMemoryProfile.GetTimestamp();
                 if (accepted)
                 {
@@ -543,10 +662,14 @@ public sealed class GuestGpuMemory : IDisposable
             if (scheduler is { Active: true })
             {
                 using var drainScope = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingDrain);
+                var timelineDrain = SharpEmu.HLE.Diagnostics.FrameTimeline.Begin();
                 scheduler.FinishMemoryAccess();
+                SharpEmu.HLE.Diagnostics.FrameTimeline.End(timelineDrain, "gpu:mapping drain FinishMemoryAccess", 5);
             }
+            var timelineBody = SharpEmu.HLE.Diagnostics.FrameTimeline.Begin();
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingApply))
                 change();
+            SharpEmu.HLE.Diagnostics.FrameTimeline.End(timelineBody, "gpu:mapping change body", 5);
         }
     }
 
